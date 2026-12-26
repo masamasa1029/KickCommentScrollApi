@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kickコメントスクロール（API版・試作）
 // @namespace    masamasa1029.kick-comment-scroll-api
-// @version      0.2.2
+// @version      0.2.3
 // @description  Kick のライブチャットをニコニコ風に動画上へ流す（Canvas 描画、コメントは API / Pusher から取得）。
 // @author       masamasa1029
 // @match        https://kick.com/*
@@ -31,18 +31,18 @@ const SETTINGS_STORAGE_KEY = "settings.v1";
 
 /** 設定の初期値。設定パネルの項目と1対1で対応する */
 const DEFAULT_SETTINGS = {
-  fontSize: 46, // フォントサイズ (px)
+  fontSize: 40, // フォントサイズ (px)
   fontFamily: "Meiryo", // フォント名 (Twitch 版と同一の扱い)
-  opacity: 0.5, // 透過度 (0〜1)
-  durationSec: 3.4, // 横切る時間 (秒)
+  opacity: 0.45, // 透過度 (0〜1)
+  durationSec: 3.5, // 横切る時間 (秒)
   outlineWidth: 3, // 縁取りの太さ (px)
   textColor: "white", // 文字色 (CSS の色指定)
   outlineColor: "black", // 縁取り色 (CSS の色指定)
   imageScale: 1, // 画像の大きさ (倍率)
   canvasMaxWidth: 1920, // Canvas 最大幅 (0 = 無制限)
   laneCount: "", // レーン数 (空欄 = 自動)。数値が入ればその値を使う
-  laneMode: "top", // レーン配置モード: "top" = 上から優先 / "spread" = 均等にばらける / "sequential" = 上から順番
-  overflowMode: "wait", // レーンが埋まっているとき: "wait" = 空くまで待つ / "overlap" = 重ねて流す / "drop" = 捨てる
+  laneMode: "spread", // レーン配置モード: "top" = 上から優先 / "spread" = 均等にばらける / "sequential" = 上から順番
+  overflowMode: "overlap", // レーンが埋まっているとき: "wait" = 空くまで待つ / "overlap" = 重ねて流す / "drop" = 捨てる
   overflowGraceSec: 2, // "overlap" / "drop" で、処分する前に空きを待つ猶予 (秒)
   showImages: true, // 画像 (エモート) を表示
   animateStamps: true, // 動くスタンプを動かす
