@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kickコメントスクロール（API版・試作）
 // @namespace    masamasa1029.kick-comment-scroll-api
-// @version      0.2.0
+// @version      0.2.1
 // @description  Kick のライブチャットをニコニコ風に動画上へ流す（Canvas 描画、コメントは API / Pusher から取得）。
 // @author       masamasa1029
 // @match        https://kick.com/*
@@ -958,6 +958,7 @@ async function startArchive(slug, uuid, generation) {
     lastCurrentTime: state.videoElement?.currentTime ?? null,
     fetching: false,
     timerId: null,
+    offsetCounts: new Map(), // 同じ秒のコメント数 (表示タイミング分散用)
   };
   apiState.archive = archive;
   archive.timerId = setInterval(() => {
@@ -983,6 +984,7 @@ function tickArchive(archive, generation) {
     Math.abs(currentTime - archive.lastCurrentTime) > 3
   ) {
     archive.buffer = [];
+    archive.offsetCounts = new Map();
     archive.fetchedUntilOffset = currentTime;
     apiState.seenMessageIds.clear();
   }
@@ -993,7 +995,7 @@ function tickArchive(archive, generation) {
   // 再生位置に到達したコメントを流す。古すぎるものは捨てる。
   while (archive.buffer.length > 0) {
     const head = archive.buffer[0];
-    if (head.offsetSeconds > currentTime + 0.2) break;
+    if (head.displayOffsetSeconds > currentTime + 0.2) break;
     archive.buffer.shift();
     if (head.offsetSeconds >= currentTime - 10) {
       ingestApiMessage(head.message);
@@ -1036,10 +1038,16 @@ async function fetchArchiveAhead(archive, generation, currentTime) {
         if (!Number.isFinite(offsetSeconds)) continue;
         lastOffset = offsetSeconds;
         if (offsetSeconds >= archive.fetchedUntilOffset - 1) {
-          archive.buffer.push({ offsetSeconds, message });
+          // 時刻は秒単位でしか分からないので、同じ秒のコメントは
+          // 1秒の中へ少しずつずらして流す (一斉に流れるのを防ぐ)。
+          const sameSecondCount = archive.offsetCounts.get(offsetSeconds) ?? 0;
+          archive.offsetCounts.set(offsetSeconds, sameSecondCount + 1);
+          const displayOffsetSeconds =
+            offsetSeconds + Math.min(sameSecondCount * 0.15, 0.9);
+          archive.buffer.push({ offsetSeconds, displayOffsetSeconds, message });
         }
       }
-      archive.buffer.sort((a, b) => a.offsetSeconds - b.offsetSeconds);
+      archive.buffer.sort((a, b) => a.displayOffsetSeconds - b.displayOffsetSeconds);
       if (lastOffset === null || lastOffset < archive.fetchedUntilOffset + 4.5) {
         // 数秒ぶんの窓を取り切ったので、窓ぶん進める。
         archive.fetchedUntilOffset += 5;
