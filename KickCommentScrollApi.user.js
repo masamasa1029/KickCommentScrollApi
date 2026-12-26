@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kickコメントスクロール（API版・試作）
 // @namespace    masamasa1029.kick-comment-scroll-api
-// @version      0.2.3
+// @version      0.2.4
 // @description  Kick のライブチャットをニコニコ風に動画上へ流す（Canvas 描画、コメントは API / Pusher から取得）。
 // @author       masamasa1029
 // @match        https://kick.com/*
@@ -953,7 +953,9 @@ async function startArchive(slug, uuid, generation) {
     channelId: channelJson.id,
     startEpochMs,
     buffer: [], // {offsetSeconds, message} の列 (時刻順)
+    history: [], // 表示済みコメント (後方シークで再利用する)
     // 途中から開いた場合は現在の再生位置から取得を始める。
+    fetchedFromOffset: state.videoElement?.currentTime ?? 0,
     fetchedUntilOffset: state.videoElement?.currentTime ?? 0,
     lastCurrentTime: state.videoElement?.currentTime ?? null,
     fetching: false,
@@ -984,9 +986,19 @@ function tickArchive(archive, generation) {
     archive.lastCurrentTime !== null &&
     Math.abs(currentTime - archive.lastCurrentTime) > 3
   ) {
-    archive.buffer = [];
-    archive.offsetCounts = new Map();
-    archive.fetchedUntilOffset = currentTime;
+    // シーク先が取得済み範囲内ならバッファを捨てずに再利用する。
+    // 範囲外なら、未来ぶんのバッファは残しつつシーク先から取得し直す。
+    archive.buffer = [...archive.history, ...archive.buffer]
+      .filter((entry) => entry.displayOffsetSeconds >= currentTime - 2)
+      .sort((a, b) => a.displayOffsetSeconds - b.displayOffsetSeconds);
+    if (
+      currentTime < archive.fetchedFromOffset - 2 ||
+      currentTime > archive.fetchedUntilOffset
+    ) {
+      archive.fetchedFromOffset = currentTime;
+      archive.fetchedUntilOffset = currentTime;
+    }
+    archive.history = [];
     apiState.seenMessageIds.clear();
   }
   archive.lastCurrentTime = currentTime;
@@ -998,6 +1010,8 @@ function tickArchive(archive, generation) {
     const head = archive.buffer[0];
     if (head.displayOffsetSeconds > currentTime + 0.2) break;
     archive.buffer.shift();
+    archive.history.push(head);
+    if (archive.history.length > 5000) archive.history.shift();
     if (head.offsetSeconds >= currentTime - 10) {
       ingestApiMessage(head.message);
     }
@@ -1015,12 +1029,12 @@ function tickArchive(archive, generation) {
 async function fetchArchiveAhead(archive, generation, currentTime) {
   if (archive.fetching) return;
   if (Date.now() < archive.nextFetchAt) return;
-  if (archive.fetchedUntilOffset >= currentTime + 25) return;
+  if (archive.fetchedUntilOffset >= currentTime + 90) return;
   archive.fetching = true;
   try {
     for (let attempt = 0; attempt < 8; attempt += 1) {
       if (generation !== apiState.generation) return;
-      if (archive.fetchedUntilOffset >= currentTime + 25) break;
+      if (archive.fetchedUntilOffset >= currentTime + 90) break;
       const startTimeIso = new Date(
         archive.startEpochMs + archive.fetchedUntilOffset * 1000,
       ).toISOString();
@@ -1064,6 +1078,11 @@ async function fetchArchiveAhead(archive, generation, currentTime) {
         archive.fetchedUntilOffset = lastOffset;
       } else {
         archive.fetchedUntilOffset += 1;
+      }
+      // 直近25秒ぶん確保できたら、残りの先読みは間隔を空けて行う。
+      if (archive.fetchedUntilOffset >= currentTime + 25) {
+        archive.nextFetchAt = Date.now() + 800;
+        break;
       }
     }
   } catch (error) {
