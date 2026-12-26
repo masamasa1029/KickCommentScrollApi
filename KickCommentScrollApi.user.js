@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kickコメントスクロール（API版・試作）
 // @namespace    masamasa1029.kick-comment-scroll-api
-// @version      0.2.1
+// @version      0.2.2
 // @description  Kick のライブチャットをニコニコ風に動画上へ流す（Canvas 描画、コメントは API / Pusher から取得）。
 // @author       masamasa1029
 // @match        https://kick.com/*
@@ -959,6 +959,7 @@ async function startArchive(slug, uuid, generation) {
     fetching: false,
     timerId: null,
     offsetCounts: new Map(), // 同じ秒のコメント数 (表示タイミング分散用)
+    nextFetchAt: 0, // 取得失敗時の再試行時刻 (連打防止)
   };
   apiState.archive = archive;
   archive.timerId = setInterval(() => {
@@ -1013,6 +1014,7 @@ function tickArchive(archive, generation) {
  */
 async function fetchArchiveAhead(archive, generation, currentTime) {
   if (archive.fetching) return;
+  if (Date.now() < archive.nextFetchAt) return;
   if (archive.fetchedUntilOffset >= currentTime + 25) return;
   archive.fetching = true;
   try {
@@ -1025,9 +1027,16 @@ async function fetchArchiveAhead(archive, generation, currentTime) {
       const response = await fetch(
         `https://kick.com/api/v2/channels/${archive.channelId}/messages` +
           `?start_time=${encodeURIComponent(startTimeIso)}`,
-        { headers: { Accept: "application/json" } },
+        {
+          headers: { Accept: "application/json" },
+          signal: AbortSignal.timeout(10000),
+        },
       );
-      if (!response.ok) break;
+      if (!response.ok) {
+        console.warn("[KickScrollApi] アーカイブ取得失敗: HTTP", response.status);
+        archive.nextFetchAt = Date.now() + 5000;
+        break;
+      }
       const responseJson = await response.json();
       if (generation !== apiState.generation) return;
       const messages = responseJson?.data?.messages ?? [];
@@ -1057,8 +1066,9 @@ async function fetchArchiveAhead(archive, generation, currentTime) {
         archive.fetchedUntilOffset += 1;
       }
     }
-  } catch {
-    // 次の定期処理で再試行する。
+  } catch (error) {
+    console.warn("[KickScrollApi] アーカイブ取得失敗:", error);
+    archive.nextFetchAt = Date.now() + 5000;
   } finally {
     archive.fetching = false;
   }
