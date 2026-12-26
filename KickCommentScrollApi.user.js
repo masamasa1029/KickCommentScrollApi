@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kickコメントスクロール（API版・試作）
 // @namespace    masamasa1029.kick-comment-scroll-api
-// @version      0.1.0
+// @version      0.2.0
 // @description  Kick のライブチャットをニコニコ風に動画上へ流す（Canvas 描画、コメントは API / Pusher から取得）。
 // @author       masamasa1029
 // @match        https://kick.com/*
@@ -816,6 +816,8 @@ const apiState = {
   pingTimerId: null,
   seenMessageIds: new Set(),
   generation: 0, // チャンネル切り替えのたびに増やし、古い取得結果を捨てる
+  archive: null, // アーカイブ再生中の状態 (下の startArchive を参照)
+  archiveUuid: null, // 取得を試みたアーカイブ uuid (失敗時の再試行抑制)
 };
 
 /**
@@ -888,6 +890,170 @@ function ingestApiMessage(message) {
     releaseCommentAnimations(dropped);
   }
   startDrawLoop();
+}
+
+
+/**
+ * 現在の URL からアーカイブ動画の情報を取り出す。
+ * kick.com/<slug>/videos/<uuid> 形式。
+ *
+ * @returns {{slug: string, uuid: string}|null}
+ */
+function archiveFromLocation() {
+  const pathParts = location.pathname.split("/").filter((part) => part !== "");
+  if (pathParts.length !== 3 || pathParts[1] !== "videos") return null;
+  const slug = decodeURIComponent(pathParts[0]);
+  const uuid = pathParts[2];
+  if (!/^[A-Za-z0-9_-]+$/.test(slug)) return null;
+  if (!/^[0-9a-fA-F-]{36}$/.test(uuid)) return null;
+  return { slug, uuid };
+}
+
+/**
+ * アーカイブのコメントを再生位置に合わせて流す。
+ * Kick は時刻指定で過去コメントを引ける (messages?start_time=...) ので、
+ * 動画の開始時刻＋再生位置の時刻で少し先まで取得しておき、
+ * 再生位置に到達したものから流す。シークしたら取り直す。
+ *
+ * @param {string} slug チャンネル slug
+ * @param {string} uuid 動画 uuid
+ * @param {number} generation 接続開始時の世代番号
+ */
+async function startArchive(slug, uuid, generation) {
+  const channelResponse = await fetch(
+    `https://kick.com/api/v2/channels/${encodeURIComponent(slug)}`,
+    { headers: { Accept: "application/json" } },
+  );
+  if (!channelResponse.ok) throw new Error(`HTTP ${channelResponse.status}`);
+  const channelJson = await channelResponse.json();
+  if (generation !== apiState.generation) return;
+
+  // 動画の開始時刻は動画一覧から uuid で引く (直近25件まで)。
+  const videosResponse = await fetch(
+    `https://kick.com/api/v2/channels/${encodeURIComponent(slug)}/videos`,
+    { headers: { Accept: "application/json" } },
+  );
+  if (!videosResponse.ok) throw new Error(`HTTP ${videosResponse.status}`);
+  const videosJson = await videosResponse.json();
+  if (generation !== apiState.generation) return;
+  const videoEntry = (Array.isArray(videosJson) ? videosJson : []).find(
+    (entry) => entry?.video?.uuid === uuid,
+  );
+  if (!videoEntry?.start_time) {
+    console.warn("[KickScrollApi] アーカイブの開始時刻が見つからない:", uuid);
+    return;
+  }
+  // start_time はタイムゾーンなし表記だが UTC。
+  const startEpochMs = Date.parse(
+    `${String(videoEntry.start_time).replace(" ", "T")}Z`,
+  );
+
+  const archive = {
+    uuid,
+    channelId: channelJson.id,
+    startEpochMs,
+    buffer: [], // {offsetSeconds, message} の列 (時刻順)
+    // 途中から開いた場合は現在の再生位置から取得を始める。
+    fetchedUntilOffset: state.videoElement?.currentTime ?? 0,
+    lastCurrentTime: state.videoElement?.currentTime ?? null,
+    fetching: false,
+    timerId: null,
+  };
+  apiState.archive = archive;
+  archive.timerId = setInterval(() => {
+    tickArchive(archive, generation);
+  }, 500);
+}
+
+/**
+ * アーカイブ再生の定期処理。先読みと、再生位置に来たコメントの表示。
+ *
+ * @param {object} archive アーカイブ状態
+ * @param {number} generation 世代番号
+ */
+function tickArchive(archive, generation) {
+  if (generation !== apiState.generation) return;
+  const video = state.videoElement;
+  if (!video || !Number.isFinite(video.currentTime)) return;
+  const currentTime = video.currentTime;
+
+  // シーク (再生位置の跳び) を検出したらバッファを取り直す。
+  if (
+    archive.lastCurrentTime !== null &&
+    Math.abs(currentTime - archive.lastCurrentTime) > 3
+  ) {
+    archive.buffer = [];
+    archive.fetchedUntilOffset = currentTime;
+    apiState.seenMessageIds.clear();
+  }
+  archive.lastCurrentTime = currentTime;
+
+  fetchArchiveAhead(archive, generation, currentTime);
+
+  // 再生位置に到達したコメントを流す。古すぎるものは捨てる。
+  while (archive.buffer.length > 0) {
+    const head = archive.buffer[0];
+    if (head.offsetSeconds > currentTime + 0.2) break;
+    archive.buffer.shift();
+    if (head.offsetSeconds >= currentTime - 10) {
+      ingestApiMessage(head.message);
+    }
+  }
+}
+
+/**
+ * 再生位置の少し先までのコメントを取得してバッファへ入れる。
+ * 1回の取得で返るのは数秒ぶんなので、足りるまで繰り返す。
+ *
+ * @param {object} archive アーカイブ状態
+ * @param {number} generation 世代番号
+ * @param {number} currentTime 現在の再生位置 (秒)
+ */
+async function fetchArchiveAhead(archive, generation, currentTime) {
+  if (archive.fetching) return;
+  if (archive.fetchedUntilOffset >= currentTime + 25) return;
+  archive.fetching = true;
+  try {
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      if (generation !== apiState.generation) return;
+      if (archive.fetchedUntilOffset >= currentTime + 25) break;
+      const startTimeIso = new Date(
+        archive.startEpochMs + archive.fetchedUntilOffset * 1000,
+      ).toISOString();
+      const response = await fetch(
+        `https://kick.com/api/v2/channels/${archive.channelId}/messages` +
+          `?start_time=${encodeURIComponent(startTimeIso)}`,
+        { headers: { Accept: "application/json" } },
+      );
+      if (!response.ok) break;
+      const responseJson = await response.json();
+      if (generation !== apiState.generation) return;
+      const messages = responseJson?.data?.messages ?? [];
+      let lastOffset = null;
+      for (const message of messages) {
+        const offsetSeconds =
+          (Date.parse(message.created_at) - archive.startEpochMs) / 1000;
+        if (!Number.isFinite(offsetSeconds)) continue;
+        lastOffset = offsetSeconds;
+        if (offsetSeconds >= archive.fetchedUntilOffset - 1) {
+          archive.buffer.push({ offsetSeconds, message });
+        }
+      }
+      archive.buffer.sort((a, b) => a.offsetSeconds - b.offsetSeconds);
+      if (lastOffset === null || lastOffset < archive.fetchedUntilOffset + 4.5) {
+        // 数秒ぶんの窓を取り切ったので、窓ぶん進める。
+        archive.fetchedUntilOffset += 5;
+      } else if (lastOffset > archive.fetchedUntilOffset) {
+        archive.fetchedUntilOffset = lastOffset;
+      } else {
+        archive.fetchedUntilOffset += 1;
+      }
+    }
+  } catch {
+    // 次の定期処理で再試行する。
+  } finally {
+    archive.fetching = false;
+  }
 }
 
 /**
@@ -1021,6 +1187,11 @@ function disconnectApi() {
     apiState.socket.close();
     apiState.socket = null;
   }
+  if (apiState.archive?.timerId != null) {
+    clearInterval(apiState.archive.timerId);
+  }
+  apiState.archive = null;
+  apiState.archiveUuid = null;
   apiState.seenMessageIds.clear();
 }
 
@@ -1029,8 +1200,26 @@ function disconnectApi() {
  * 既に同じ slug へ接続中なら何もしない。
  */
 async function ensureApiConnection() {
+  const archive = archiveFromLocation();
+  if (archive) {
+    if (apiState.archiveUuid === archive.uuid) return;
+    disconnectApi();
+    apiState.archiveUuid = archive.uuid;
+    apiState.slug = archive.slug;
+    const generation = apiState.generation;
+    try {
+      await startArchive(archive.slug, archive.uuid, generation);
+    } catch (error) {
+      console.warn("[KickScrollApi] アーカイブ情報の取得に失敗:", error);
+      if (generation === apiState.generation) {
+        apiState.slug = null;
+        apiState.archiveUuid = null;
+      }
+    }
+    return;
+  }
   const slug = slugFromLocation();
-  if (slug === apiState.slug) return;
+  if (slug === apiState.slug && !apiState.archive) return;
   disconnectApi();
   if (!slug) return;
   apiState.slug = slug;
