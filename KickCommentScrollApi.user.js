@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kickコメントスクロール（API版・試作）
 // @namespace    masamasa1029.kick-comment-scroll-api
-// @version      0.2.5
+// @version      0.2.6
 // @description  Kick のライブチャットをニコニコ風に動画上へ流す（Canvas 描画、コメントは API / Pusher から取得）。
 // @author       masamasa1029
 // @match        https://kick.com/*
@@ -977,6 +977,9 @@ async function startArchive(slug, uuid, generation) {
     fetchedUntilOffset: state.videoElement?.currentTime ?? 0,
     lastCurrentTime: state.videoElement?.currentTime ?? null,
     fetching: false,
+    // 取得範囲を取り直すたびに増やす。シーク前に投げた取得の応答が
+    // 遅れて返ってきても、取得済み範囲の計算へ混ぜないための世代。
+    fetchEpoch: 0,
     timerId: null,
     offsetCounts: new Map(), // 同じ秒のコメント数 (表示タイミング分散用)
     nextFetchAt: 0, // 取得失敗時の再試行時刻 (連打防止)
@@ -1015,6 +1018,11 @@ function tickArchive(archive, generation) {
     ) {
       archive.fetchedFromOffset = currentTime;
       archive.fetchedUntilOffset = currentTime;
+      // シーク前に投げた取得の応答を捨てる。捨てないと、古い応答が
+      // 取得済み範囲をシーク先より先へ進めてしまい、シーク先付近の
+      // コメントが未取得のまま空白になってしばらく流れない。
+      archive.fetchEpoch += 1;
+      archive.nextFetchAt = 0;
     }
     archive.history = [];
     apiState.seenMessageIds.clear();
@@ -1035,6 +1043,7 @@ function tickArchive(archive, generation) {
     archive.history = [];
     archive.fetchedFromOffset = currentTime;
     archive.fetchedUntilOffset = currentTime;
+    archive.fetchEpoch += 1;
     archive.nextFetchAt = 0;
     apiState.seenMessageIds.clear();
   }
@@ -1068,9 +1077,11 @@ async function fetchArchiveAhead(archive, generation, currentTime) {
   if (Date.now() < archive.nextFetchAt) return;
   if (archive.fetchedUntilOffset >= currentTime + 90) return;
   archive.fetching = true;
+  const fetchEpoch = archive.fetchEpoch;
   try {
     for (let attempt = 0; attempt < 8; attempt += 1) {
       if (generation !== apiState.generation) return;
+      if (fetchEpoch !== archive.fetchEpoch) return;
       if (archive.fetchedUntilOffset >= currentTime + 90) break;
       const startTimeIso = new Date(
         archive.startEpochMs + archive.fetchedUntilOffset * 1000,
@@ -1083,6 +1094,8 @@ async function fetchArchiveAhead(archive, generation, currentTime) {
           signal: AbortSignal.timeout(10000),
         },
       );
+      // シークで取得範囲を取り直していたら、この応答は捨てる。
+      if (fetchEpoch !== archive.fetchEpoch) return;
       if (!response.ok) {
         console.warn("[KickScrollApi] アーカイブ取得失敗: HTTP", response.status);
         archive.nextFetchAt = Date.now() + 5000;
@@ -1090,6 +1103,7 @@ async function fetchArchiveAhead(archive, generation, currentTime) {
       }
       const responseJson = await response.json();
       if (generation !== apiState.generation) return;
+      if (fetchEpoch !== archive.fetchEpoch) return;
       const messages = responseJson?.data?.messages ?? [];
       let lastOffset = null;
       for (const message of messages) {
@@ -1123,6 +1137,8 @@ async function fetchArchiveAhead(archive, generation, currentTime) {
       }
     }
   } catch (error) {
+    // シーク前の取得の失敗で、シーク先の取得まで遅らせない。
+    if (fetchEpoch !== archive.fetchEpoch) return;
     console.warn("[KickScrollApi] アーカイブ取得失敗:", error);
     archive.nextFetchAt = Date.now() + 5000;
   } finally {
