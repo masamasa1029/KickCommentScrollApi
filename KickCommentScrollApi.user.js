@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kickコメントスクロール（API版・試作）
 // @namespace    masamasa1029.kick-comment-scroll-api
-// @version      0.2.4
+// @version      0.2.5
 // @description  Kick のライブチャットをニコニコ風に動画上へ流す（Canvas 描画、コメントは API / Pusher から取得）。
 // @author       masamasa1029
 // @match        https://kick.com/*
@@ -818,6 +818,8 @@ const apiState = {
   generation: 0, // チャンネル切り替えのたびに増やし、古い取得結果を捨てる
   archive: null, // アーカイブ再生中の状態 (下の startArchive を参照)
   archiveUuid: null, // 取得を試みたアーカイブ uuid (失敗時の再試行抑制)
+  archiveRetryUuid: null, // 開始に失敗したアーカイブ uuid (再試行待ちの対象)
+  archiveRetryAt: 0, // 上の uuid を再試行してよい時刻 (連打防止)
 };
 
 /**
@@ -920,18 +922,27 @@ function archiveFromLocation() {
  * @param {number} generation 接続開始時の世代番号
  */
 async function startArchive(slug, uuid, generation) {
+  // タイムアウトが無いと、応答が返らないときに開始処理が止まったまま
+  // リロードまでコメントが流れない状態になる。
   const channelResponse = await fetch(
     `https://kick.com/api/v2/channels/${encodeURIComponent(slug)}`,
-    { headers: { Accept: "application/json" } },
+    {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(10000),
+    },
   );
   if (!channelResponse.ok) throw new Error(`HTTP ${channelResponse.status}`);
   const channelJson = await channelResponse.json();
   if (generation !== apiState.generation) return;
+  if (!channelJson.id) throw new Error("チャンネルIDが取得できない");
 
   // 動画の開始時刻は動画一覧から uuid で引く (直近25件まで)。
   const videosResponse = await fetch(
     `https://kick.com/api/v2/channels/${encodeURIComponent(slug)}/videos`,
-    { headers: { Accept: "application/json" } },
+    {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(10000),
+    },
   );
   if (!videosResponse.ok) throw new Error(`HTTP ${videosResponse.status}`);
   const videosJson = await videosResponse.json();
@@ -947,6 +958,13 @@ async function startArchive(slug, uuid, generation) {
   const startEpochMs = Date.parse(
     `${String(videoEntry.start_time).replace(" ", "T")}Z`,
   );
+  if (!Number.isFinite(startEpochMs)) {
+    console.warn(
+      "[KickScrollApi] アーカイブの開始時刻を解釈できない:",
+      videoEntry.start_time,
+    );
+    return;
+  }
 
   const archive = {
     uuid,
@@ -999,6 +1017,25 @@ function tickArchive(archive, generation) {
       archive.fetchedUntilOffset = currentTime;
     }
     archive.history = [];
+    apiState.seenMessageIds.clear();
+  }
+
+  // 取得位置が再生位置より大きく遅れていたら、現在位置へ跳ばして
+  // 自己回復する。開始時に動画要素を掴めていないと取得位置が0秒付近に
+  // 残り、シークの跳びも検出できず、古いコメントを捨て続けながら
+  // エラー無しで流れない状態になるため。遅れた分は表示対象外
+  // (10秒より古いものは捨てる) なので、跳ばしても失うものはない。
+  if (archive.fetchedUntilOffset < currentTime - 30) {
+    console.warn("[KickScrollApi] アーカイブ取得位置を現在位置へ合わせ直した:", {
+      currentTime,
+      fetchedFromOffset: archive.fetchedFromOffset,
+      fetchedUntilOffset: archive.fetchedUntilOffset,
+    });
+    archive.buffer = [];
+    archive.history = [];
+    archive.fetchedFromOffset = currentTime;
+    archive.fetchedUntilOffset = currentTime;
+    archive.nextFetchAt = 0;
     apiState.seenMessageIds.clear();
   }
   archive.lastCurrentTime = currentTime;
@@ -1240,17 +1277,39 @@ async function ensureApiConnection() {
   const archive = archiveFromLocation();
   if (archive) {
     if (apiState.archiveUuid === archive.uuid) return;
+    // 開始に失敗した直後は少し待ってから再試行する (連打防止)。
+    if (
+      apiState.archiveRetryUuid === archive.uuid &&
+      Date.now() < apiState.archiveRetryAt
+    ) {
+      return;
+    }
     disconnectApi();
     apiState.archiveUuid = archive.uuid;
     apiState.slug = archive.slug;
     const generation = apiState.generation;
     try {
       await startArchive(archive.slug, archive.uuid, generation);
+      if (generation !== apiState.generation) return;
+      if (apiState.archive) {
+        apiState.archiveRetryUuid = null;
+        apiState.archiveRetryAt = 0;
+      } else {
+        // 開始時刻が見つからない等で開始できなかった。archiveUuid を
+        // 残すとリロードまで二度と試みないので、待って再試行できる
+        // ように戻す (配信終了直後で一覧に載っていない場合にも効く)。
+        apiState.slug = null;
+        apiState.archiveUuid = null;
+        apiState.archiveRetryUuid = archive.uuid;
+        apiState.archiveRetryAt = Date.now() + 30000;
+      }
     } catch (error) {
       console.warn("[KickScrollApi] アーカイブ情報の取得に失敗:", error);
       if (generation === apiState.generation) {
         apiState.slug = null;
         apiState.archiveUuid = null;
+        apiState.archiveRetryUuid = archive.uuid;
+        apiState.archiveRetryAt = Date.now() + 5000;
       }
     }
     return;
