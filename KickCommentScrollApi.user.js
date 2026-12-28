@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         Kickコメントスクロール（API版・試作）
+// @name         Kickコメントスクロール（API版）
 // @namespace    masamasa1029.kick-comment-scroll-api
-// @version      0.2.6
+// @version      0.2.7
 // @description  Kick のライブチャットをニコニコ風に動画上へ流す（Canvas 描画、コメントは API / Pusher から取得）。
 // @author       masamasa1029
 // @match        https://kick.com/*

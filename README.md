@@ -1,4 +1,4 @@
-# Kickコメントスクロール（API版・試作）
+# Kickコメントスクロール（API版）
 
 Kick のライブチャットとアーカイブのチャットリプレイをニコニコ風に動画上へ流す Tampermonkey スクリプトです。
 
@@ -22,7 +22,6 @@ https://raw.githubusercontent.com/masamasa1029/KickCommentScrollApi/main/KickCom
 ## 注意
 
 - Kick の非公式 API を使っているため、Kick 側の仕様変更で動かなくなることがあります
-- 試作版です
 
 ## ライセンス
 
