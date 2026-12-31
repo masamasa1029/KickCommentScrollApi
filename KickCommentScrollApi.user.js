@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kickコメントスクロール（API版）
 // @namespace    masamasa1029.kick-comment-scroll-api
-// @version      0.2.7
+// @version      0.2.8
 // @description  Kick のライブチャットをニコニコ風に動画上へ流す（Canvas 描画、コメントは API / Pusher から取得）。
 // @author       masamasa1029
 // @match        https://kick.com/*
@@ -41,6 +41,7 @@ const DEFAULT_SETTINGS = {
   imageScale: 1, // 画像の大きさ (倍率)
   canvasMaxWidth: 1920, // Canvas 最大幅 (0 = 無制限)
   laneCount: "", // レーン数 (空欄 = 自動)。数値が入ればその値を使う
+  verticalMargin: 10, // 上下マージン (px)。動画の上下端から開ける余白
   laneMode: "spread", // レーン配置モード: "top" = 上から優先 / "spread" = 均等にばらける / "sequential" = 上から順番
   overflowMode: "overlap", // レーンが埋まっているとき: "wait" = 空くまで待つ / "overlap" = 重ねて流す / "drop" = 捨てる
   overflowGraceSec: 2, // "overlap" / "drop" で、処分する前に空きを待つ猶予 (秒)
@@ -79,6 +80,7 @@ function normalizeSettings() {
   settings.outlineWidth = Math.min(20, Math.max(0, settings.outlineWidth));
   settings.imageScale = Math.min(4, Math.max(0.1, settings.imageScale));
   settings.canvasMaxWidth = Math.max(0, settings.canvasMaxWidth);
+  settings.verticalMargin = Math.min(200, Math.max(0, settings.verticalMargin));
 }
 
 /**
@@ -149,12 +151,13 @@ function laneHeightPx() {
   return Math.ceil(settings.fontSize * 1.35);
 }
 
-/** 有効なレーン数。設定が空欄なら Canvas の高さから自動で決める */
+/** 有効なレーン数。設定が空欄なら、上下マージンを除いた高さから自動で決める */
 function effectiveLaneCount() {
   const configured = Number.parseInt(settings.laneCount, 10);
   if (Number.isFinite(configured) && configured > 0) return configured;
-  if (state.canvasCssHeight <= 0) return 1;
-  return Math.max(1, Math.floor(state.canvasCssHeight / laneHeightPx()));
+  const innerHeight = state.canvasCssHeight - settings.verticalMargin * 2;
+  if (innerHeight <= 0) return 1;
+  return Math.max(1, Math.floor(innerHeight / laneHeightPx()));
 }
 
 // ---------------------------------------------------------------------------
@@ -731,7 +734,7 @@ function drawFrame(nowMs) {
   const imageTopOffset = (heightPerLane - imageHeight) / 2;
   for (const comment of state.activeComments) {
     if (!comment.sprite) continue;
-    const drawY = comment.laneIndex * heightPerLane;
+    const drawY = settings.verticalMargin + comment.laneIndex * heightPerLane;
     const drawX = comment.positionX - comment.spritePadding;
     context.drawImage(
       comment.sprite,
@@ -1567,6 +1570,7 @@ const SETTING_FIELDS = [
     step: "50",
   },
   { key: "laneCount", label: "レーン数 (空欄=自動)", type: "text" },
+  { key: "verticalMargin", label: "上下マージン (px)", type: "number", step: "1" },
   {
     key: "laneMode",
     label: "レーン配置モード",

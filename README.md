@@ -17,7 +17,7 @@ https://raw.githubusercontent.com/masamasa1029/KickCommentScrollApi/main/KickCom
 - Kick の配信ページを開くと、コメントが動画の上を流れます
 - 設定は Tampermonkey メニューの「コメントスクロール設定を開く」か、
   Alt+Shift+K で開けます
-- フォントサイズ・透過度・流れる速さ・レーン数・配置モードなどを変えられます
+- フォントサイズ・透過度・流れる速さ・上下マージン・レーン数・配置モードなどを変えられます
 
 ## 注意
 
